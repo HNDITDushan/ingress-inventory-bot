@@ -33,6 +33,8 @@ STAT_FIELDS = [
     "Research Days Completed", "First Saturday Events", "Second Sunday Events", "OPR Live Events",
     "Orion Tokens", "Orion Link And Field Points", "Apollo Tokens", "Apollo Mod Battle Points",
     "Cygnus Tokens", "Cygnus Battle Beacons", "Recursions", "Months Subscribed",
+    # Added later; kept at the end so the numbers in older buttons still point at the same stat.
+    "Cygnus Reso Points",
 ]
 STAT_INDEX = {name: i for i, name in enumerate(STAT_FIELDS)}
 KNOWN_HEADERS = sorted(TEXT_FIELDS + STAT_FIELDS, key=len, reverse=True)
@@ -112,17 +114,30 @@ def _cells(line: str):
 
 
 def _match_headers(line: str):
-    """Split a header row whose tabs became spaces, using the known stat names."""
-    rest = " ".join(line.split())
-    headers = []
-    while rest:
+    """Split a header row whose tabs became spaces, using the known stat names.
+
+    Words that don't start a known name (a stat Ingress added after this was
+    written) are kept together as one unknown name, up to the next known one.
+    """
+    words = line.split()
+    headers, unknown, i = [], [], 0
+    while i < len(words):
+        rest = " ".join(words[i:])
         for name in KNOWN_HEADERS:
             if rest == name or rest.startswith(name + " "):
+                if unknown:
+                    headers.append(" ".join(unknown))
+                    unknown = []
                 headers.append(name)
-                rest = rest[len(name):].lstrip()
+                i += len(name.split())
                 break
         else:
-            return None
+            unknown.append(words[i])
+            i += 1
+    if unknown:
+        headers.append(" ".join(unknown))
+    if not any(h in TEXT_FIELDS for h in headers) or sum(h in STAT_INDEX for h in headers) < 5:
+        return None
     return headers
 
 
@@ -144,6 +159,12 @@ def parse_stats(text: str) -> dict:
         values = value_line.split()
         if values[:2] == ["ALL", "TIME"]:
             values = ["ALL TIME"] + values[2:]
+        if len(values) > len(headers):
+            # Two new stat names side by side got read as one, so the numbers would shift.
+            raise StatsError(
+                "Ingress has stat names I don't know yet, so I can't line the numbers up. "
+                "Please tell the bot owner."
+            )
     if len(values) < len(headers):
         raise StatsError("Some numbers are missing. Please copy the stats again and paste all of it.")
 
@@ -706,6 +727,150 @@ def onyx_multiple(values: dict, stat: str):
     return None
 
 
+# Lifetime AP worth marking on the timeline: 1M, 5M, then every 10M.
+def _ap_milestones(top: int):
+    marks = [1_000_000, 5_000_000]
+    m = 10_000_000
+    while m <= top:
+        marks.append(m)
+        m += 10_000_000
+    return [x for x in marks if x <= top]
+
+
+def timeline_events(history):
+    """What changed between saved stats, newest first.
+
+    history is load_history() output. Each event is
+    {"at": datetime, "since": datetime of the paste before, "kind", "title", "detail", "tier"}
+    with kind "level", "ap" or "medal" ("tier" is the medal tier, or None). An event
+    is dated by the first paste that shows it, so it happened at or before "at" and
+    after "since". Nothing is made for the first paste: there's nothing to compare.
+    """
+    events = []
+    for (prev_at, prev), (at_text, cur) in zip(history, history[1:]):
+        at = datetime.strptime(at_text, TS_FORMAT)
+        since = datetime.strptime(prev_at, TS_FORMAT)
+
+        def add(kind, title, detail, tier=None):
+            events.append({"at": at, "since": since, "kind": kind, "title": title,
+                           "detail": detail, "tier": tier})
+
+        old_level, new_level = prev.get("Level"), cur.get("Level")
+        if old_level and new_level and new_level > old_level:
+            for lvl in range(old_level + 1, new_level + 1):
+                add("level", f"Level {lvl}", "Agent level up")
+        old_ap, new_ap = prev.get("Lifetime AP"), cur.get("Lifetime AP")
+        if old_ap and new_ap and new_ap > old_ap:
+            for mark in _ap_milestones(new_ap):
+                if mark > old_ap:
+                    add("ap", f"{mark:,} AP", "Lifetime AP milestone")
+        for medal, stat, thresholds in MEDAL_STATS:
+            old, new = prev.get(stat), cur.get(stat)
+            if old is None or new is None or new <= old:
+                continue
+            for i, t in enumerate(thresholds):
+                if old < t <= new:
+                    add("medal", medal, TIERS[i], TIERS[i])
+            onyx = thresholds[-1]
+            for times in range(max(2, old // onyx + 1), new // onyx + 1):
+                add("medal", medal, f"Onyx ×{times}", "Onyx")
+    events.reverse()  # newest paste first; within a paste keep level, AP, medals order
+    order = []
+    i = 0
+    while i < len(events):
+        j = i
+        while j < len(events) and events[j]["at"] == events[i]["at"]:
+            j += 1
+        order += events[i:j][::-1]
+        i = j
+    return order
+
+
+def ap_periods(history, kind: str):
+    """Lifetime AP gained per calendar year ("year") or month ("month"), newest first.
+
+    [{"key": "2026" or "2026-11", "gain", "end_ap", "partial"}]. A period counts from
+    the last paste before it; the first period with no paste before it counts from
+    its own first paste, so it's only part of that period ("partial").
+    """
+    width = 4 if kind == "year" else 7
+    periods = {}
+    for taken_at, values in history:
+        ap = values.get("Lifetime AP")
+        if ap is None:
+            continue
+        key = taken_at[:width]
+        first, _last = periods.get(key, (ap, ap))
+        periods[key] = (first, ap)
+    out, prev_end = [], None
+    for key in sorted(periods):
+        first, last = periods[key]
+        start = prev_end if prev_end is not None else first
+        out.append({"key": key, "gain": max(0, last - start), "end_ap": last,
+                    "partial": prev_end is None})
+        prev_end = last
+    return out[::-1]
+
+
+def estimated_level(values: dict):
+    """The level the stats point to, for pastes from before Ingress showed Level:
+    the highest level whose Current AP and stat-medal needs are met. Event medals
+    can't be seen, so it can only come out lower than the real level, never higher."""
+    ap = values.get("Current AP", values.get("Lifetime AP"))
+    if ap is None:
+        return None
+    progress = medal_progress(values)
+    have = {t: sum(1 for p in progress if p[3] >= i) for i, t in enumerate(TIERS)}
+    level = 1
+    for lvl in sorted(LEVELS):
+        ap_needed, reqs = LEVELS[lvl]
+        if ap >= ap_needed and all(have[t] >= n for t, n in reqs):
+            level = lvl
+        else:
+            break
+    return level
+
+
+def level_timeline(history):
+    """Levels reached and Recursions, oldest first, with how long each level took.
+
+    [{"kind": "level" | "recursion", "level", "recursion", "at", "since", "days",
+      "estimated"}]. "days" is the time since the level before it (or the Recursion)
+    was reached; None for the first one seen, as its start isn't known. "estimated"
+    marks a level read from AP and medals because the paste had no Level.
+    """
+    events, level, recursion, last_at = [], None, None, None
+    prev_at = None
+    for at_text, values in history:
+        at = datetime.strptime(at_text, TS_FORMAT)
+        rec = values.get("Recursions", 0)
+        lvl = values.get("Level")
+        estimated = lvl is None
+        if estimated:
+            lvl = estimated_level(values)
+        if lvl is None:
+            prev_at = at
+            continue
+        if recursion is not None and rec > recursion:
+            events.append({"kind": "recursion", "level": 1, "recursion": rec, "at": at,
+                           "since": prev_at, "estimated": False,
+                           "days": (at - last_at).total_seconds() / 86400 if last_at else None})
+            level, last_at = 1, at
+        # Before any Recursion or real Level, a rising estimate only means the
+        # guess caught up (an event medal it couldn't see), not a level-up.
+        if level is not None and lvl > level and not (estimated and last_at is None):
+            for reached in range(level + 1, lvl + 1):
+                events.append({"kind": "level", "level": reached, "recursion": rec, "at": at,
+                               "since": prev_at, "estimated": estimated,
+                               "days": (at - last_at).total_seconds() / 86400 if last_at else None})
+                last_at = at
+        if level is None or lvl > level or (recursion is not None and rec > recursion):
+            level = lvl
+        recursion = rec
+        prev_at = at
+    return events
+
+
 # Streak medals: the stat is a running streak, so it grows one per day while kept up.
 STREAK_STATS = {"Longest Sojourner Streak"}
 # Monthly events: at most one a month, so pace is one per month, not the measured rate.
@@ -715,13 +880,20 @@ MONTHLY_EVENT_STATS = {"First Saturday Events", "Second Sunday Events"}
 def near_medals(conn, agent, values: dict, limit: int = 5):
     """Medals closest to their next tier, with an estimate from the agent's daily pace.
 
-    [{"medal", "stat", "value", "next", "tier", "left", "pct", "per_day", "days"}]
-    "days" is None when there is no pace yet (or no growth); "per_day" is None then too.
+    [{"medal", "stat", "value", "next", "tier", "times", "left", "pct", "per_day", "days"}]
+    A finished (Onyx) medal is counted toward its next Onyx multiple: "times" is that
+    multiple (11 for ×11), and "pct" is how far into the current step. "times" is None
+    for an ordinary tier. "days" is None when there is no pace yet (or no growth);
+    "per_day" is None then too.
     """
     out = []
     for medal, stat, value, tier, nxt in medal_progress(values):
+        times = None
         if nxt is None:
-            continue
+            done, nxt, pct = onyx_multiple(values, stat)
+            times = done + 1
+        else:
+            pct = int(value * 100 / nxt)
         if stat in STREAK_STATS:
             per_day = 1.0
         elif stat in MONTHLY_EVENT_STATS:
@@ -732,10 +904,11 @@ def near_medals(conn, agent, values: dict, limit: int = 5):
         left = nxt - value
         out.append({
             "medal": medal, "stat": stat, "value": value, "next": nxt,
-            "tier": TIERS[tier + 1], "left": left, "pct": int(value * 100 / nxt),
-            "per_day": per_day, "days": math.ceil(left / per_day) if per_day else None,
+            "tier": "Onyx" if times else TIERS[tier + 1], "times": times, "left": left,
+            "pct": pct, "per_day": per_day,
+            "days": math.ceil(left / per_day) if per_day else None,
         })
-    out.sort(key=lambda m: m["value"] / m["next"], reverse=True)
+    out.sort(key=lambda m: m["pct"], reverse=True)
     return out[:limit]
 
 

@@ -128,6 +128,18 @@ Send `/start` (or `/menu`). Everything can be done with buttons:
   export (.xlsx) and every leaderboard in it is updated at once, after a preview.
   "Pass X" goals move on by themselves: when you pass X the goal becomes "pass"
   the next agent up, and a newer list keeps the target current.
+- **🕰 Timeline** (in 📊 Stats & goals): your medal tiers, Onyx multiples
+  (Recharger Onyx ×11), level-ups and Lifetime AP milestones (1M, 5M, then every
+  10M), newest first, one quote block per year, 15 per page. Each is dated by the
+  first paste that shows it; "after 03 Oct" means it happened between that day and
+  the paste. Near Medals also counts finished medals toward their next Onyx multiple.
+  Three more timelines sit under it:
+  - 📆 **Yearly AP** and 🗓 **Monthly AP**: Lifetime AP gained in each year or month
+    (monthly grouped by year), with a bar against your best one 🏆 and your total
+    at the end of it.
+  - 🆙 **Levels**: each level reached in a Recursion, with the days it took since
+    the level before, and L1 → top in N days. Tap ♻️ R1, R2… to see each Recursion.
+    Pastes from before Ingress showed Level are read from Current AP and medals (≈).
 
 Buttons never expire. Old menus keep working, even after the bot restarts.
 

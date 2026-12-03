@@ -1694,7 +1694,8 @@ def medals_section(conn, agent, values, now: datetime) -> str:
         return ""
     entries, no_pace = [], False
     for m in medals:
-        head = (f"{TIER_EMOJI[m['tier']]} <b>{esc(m['medal'])}</b> → {m['tier']} · {m['pct']}%\n"
+        target = f"Onyx ×{m['times']}" if m["times"] else m["tier"]
+        head = (f"{TIER_EMOJI[m['tier']]} <b>{esc(m['medal'])}</b> → {target} · {m['pct']}%\n"
                 f"   Need <b>{fmt_stat(m['stat'], m['left'])}</b> more "
                 f"({fmt_stat(m['stat'], m['value'])} / {fmt_stat(m['stat'], m['next'])})")
         if m["days"] is not None:
@@ -1711,7 +1712,7 @@ def medals_section(conn, agent, values, now: datetime) -> str:
             head += "\n   ⏳ <i>— no progress measured yet</i>"
             no_pace = True
         entries.append(head)
-    notes = ["closest to the next tier first"]
+    notes = ["closest to the next tier first · ⚫ ×N is your next Onyx multiple"]
     avg = stats.ap_report(conn, agent, now)["avg"]
     if avg and avg["basis"] == "career":
         notes.append("dates use your daily average over your whole career")
@@ -2089,10 +2090,165 @@ def stats_screen(conn, uid: int, agent=None, note: str = ""):
         [(f"🏆 Completed ({len(completed)})", f"gdone:{agent['id']}")] if completed else [],
         [("🏁 Leaderboards", f"lbs:{agent['id']}"), ("📈 All stats", f"statsall:{agent['id']}")],
         [("📋 Full stats", f"statsfull:{agent['id']}"), ("🏅 Medal count", f"amedals:{agent['id']}")],
-        [("📅 Start date", f"astart:{agent['id']}"), ("🌐 Sync the-grid", "grid")],
+        [("🕰 Timeline", f"tline:{agent['id']}:0"), ("📅 Start date", f"astart:{agent['id']}")],
+        [("🌐 Sync the-grid", "grid")],
         *others[:5],
         [HOME],
     )
+
+
+TIMELINE_PAGE = 15
+TIMELINE_EMOJI = {"level": "🆙", "ap": "🔥"}
+
+
+def timeline_screen(conn, agent, page: int = 0):
+    """🕰 Timeline: medals, Onyx multiples, levels and AP milestones, newest first,
+    one quote block per year."""
+    aid = agent["id"]
+    events = stats.timeline_events(stats.load_history(conn, aid))
+    back = [("⬅️ Stats", f"stats:{aid}"), HOME]
+    head = f"🕰 <b>TIMELINE</b> · {esc(agent['name'])}"
+    if not events:
+        return (head + "\n\n<i>Nothing yet. The timeline fills in as you paste stats: each medal tier, "
+                "Onyx multiple, level and AP milestone shows up on the day a paste first shows it.</i>",
+                keyboard(timeline_nav(aid, "moments"), back))
+    pages = (len(events) + TIMELINE_PAGE - 1) // TIMELINE_PAGE
+    page = max(0, min(page, pages - 1))
+    shown = events[page * TIMELINE_PAGE:(page + 1) * TIMELINE_PAGE]
+    lines = [head + (f" · page {page + 1}/{pages}" if pages > 1 else ""),
+             f"<i>{plural(len(events), 'moment')} from your saved stats</i>"]
+    year, block = None, []
+
+    def close():
+        if block:
+            lines.append("<blockquote>" + "\n\n".join(block) + "</blockquote>")
+
+    for e in shown:
+        if e["at"].year != year:
+            close()
+            year, block = e["at"].year, []
+            lines.append(f"\n📆 <b>{year}</b>")
+        emoji = TIER_EMOJI[e["tier"]] if e["tier"] else TIMELINE_EMOJI[e["kind"]]
+        when = f"🕒 {e['at']:%d %b %Y} · {e['at']:%H:%M}"
+        if (e["at"] - e["since"]).total_seconds() > 86400:
+            when += f" <i>(after {e['since']:%d %b})</i>"
+        block.append(f"{emoji} <b>{esc(e['title'])}</b>\n   {esc(e['detail'])}\n   {when}")
+    close()
+    lines.append("\n<i>Dated by the first paste that shows it. \"after\" means it happened "
+                 "between that day and the paste.</i>")
+    nav = []
+    if page > 0:
+        nav.append(("⬅️ Newer", f"tline:{aid}:{page - 1}"))
+    if page < pages - 1:
+        nav.append(("Older ➡️", f"tline:{aid}:{page + 1}"))
+    return "\n".join(lines), keyboard(nav, timeline_nav(aid, "moments"), back)
+
+
+def fmt_days(days) -> str:
+    """How long a level took: '12 days', '5h', 'same paste'."""
+    if days is None:
+        return "—"
+    if days < 1 / 24:
+        return "same paste"
+    if days < 1:
+        return f"{round(days * 24)}h"
+    d = round(days)
+    return f"{d:,} day{'' if d == 1 else 's'}"
+
+
+def timeline_nav(aid: int, here: str):
+    """The row that switches between the four timelines."""
+    tabs = [("🕰 Moments", f"tline:{aid}:0", "moments"), ("📆 Yearly AP", f"tlyear:{aid}", "year"),
+            ("🗓 Monthly AP", f"tlmonth:{aid}", "month"), ("🆙 Levels", f"tllvl:{aid}", "levels")]
+    return [(label, data) for label, data, key in tabs if key != here]
+
+
+def ap_timeline_screen(conn, agent, kind: str):
+    """📆 Yearly or 🗓 Monthly AP: AP gained in each period, newest first, with a bar
+    against the best one. Monthly goes in one quote block per year."""
+    aid = agent["id"]
+    periods = stats.ap_periods(stats.load_history(conn, aid), kind)
+    title = "📆 <b>YEARLY AP</b>" if kind == "year" else "🗓 <b>MONTHLY AP</b>"
+    nav = keyboard(timeline_nav(aid, kind)[:2], timeline_nav(aid, kind)[2:],
+                   [("⬅️ Stats", f"stats:{aid}"), HOME])
+    if not periods:
+        return f"{title} · {esc(agent['name'])}\n\n<i>Paste stats to start this timeline.</i>", nav
+    best = max(periods, key=lambda p: p["gain"])
+    top = best["gain"] or 1
+
+    def line(p, name):
+        mark = " 🏆" if p is best and len(periods) > 1 else ""
+        part = " <i>(partial)</i>" if p["partial"] else ""
+        return (f"<b>{name}</b> · +{fmt_short(p['gain'])} AP{mark}{part}\n"
+                f"{progress_bar(p['gain'] * 100 // top)} → {fmt_short(p['end_ap'])}")
+
+    lines = [f"{title} · {esc(agent['name'])}"]
+    if kind == "year":
+        lines.append("<blockquote>" + "\n\n".join(line(p, f"📆 {p['key']}") for p in periods)
+                     + "</blockquote>")
+    else:
+        year, block = None, []
+        for p in periods:
+            if p["key"][:4] != year:
+                if block:
+                    lines.append("<blockquote>" + "\n".join(block) + "</blockquote>")
+                year, block = p["key"][:4], []
+                total = sum(q["gain"] for q in periods if q["key"][:4] == year)
+                lines.append(f"\n📆 <b>{year}</b> · +{fmt_short(total)} AP")
+            month = datetime.strptime(p["key"], "%Y-%m").strftime("%b")
+            block.append(line(p, month))
+        lines.append("<blockquote>" + "\n".join(block) + "</blockquote>")
+    lines.append(f"\n<i>Lifetime AP gained, counted from the last paste before each "
+                 f"{kind}. → is your total at its end. 🏆 best {kind}. A partial {kind} "
+                 f"starts at your first saved stats.</i>")
+    return "\n".join(lines), nav
+
+
+def levels_timeline_screen(conn, agent, recursion=None):
+    """🆙 Levels: when each level was reached and how many days it took, one
+    Recursion at a time (the latest first)."""
+    aid = agent["id"]
+    history = stats.load_history(conn, aid)
+    events = stats.level_timeline(history)
+    head = f"🆙 <b>LEVELS</b> · {esc(agent['name'])}"
+    nav_rows = [timeline_nav(aid, "levels"), [("⬅️ Stats", f"stats:{aid}"), HOME]]
+    if not events:
+        return (head + "\n\n<i>No level-ups in your saved stats yet. They show here as you "
+                "paste stats while levelling.</i>", keyboard(*nav_rows))
+    runs = sorted({e["recursion"] for e in events})
+    if recursion not in runs:
+        recursion = runs[-1]
+    run = [e for e in events if e["recursion"] == recursion]
+    rec_label = f"♻️ Recursion {recursion}" if recursion else "Before Recursions"
+    lines = [head, f"\n<b>{rec_label}</b>"]
+    start = next((e for e in run if e["kind"] == "recursion"), None)
+    top = max((e for e in run if e["kind"] == "level"), key=lambda e: e["level"], default=None)
+    if start and top:
+        lines.append(f"L1 → L{top['level']} in <b>{fmt_days((top['at'] - start['at']).total_seconds() / 86400)}</b>"
+                     f" ({start['at']:%d %b %Y} – {top['at']:%d %b %Y})")
+    rows = []
+    for e in run:
+        when = f"{e['at']:%d %b %Y}"
+        if e["kind"] == "recursion":
+            rows.append(f"♻️ <b>Recursion {e['recursion']}</b> · {when} · back to L1")
+            continue
+        approx = "≈" if e["estimated"] else ""
+        rows.append(f"🆙 <b>L{e['level']}</b> · {approx}{when} · <b>{fmt_days(e['days'])}</b>")
+    lines.append("<blockquote>" + "\n".join(rows) + "</blockquote>")
+    latest = stats.latest_snapshot(conn, aid)
+    last = events[-1]
+    if recursion == runs[-1] and latest:
+        level = latest["values"].get("Level") or stats.estimated_level(latest["values"])
+        so_far = (datetime.now() - last["at"]).total_seconds() / 86400
+        if level and level < 16:
+            lines.append(f"⏳ Now L{level} for {fmt_days(so_far)} so far")
+    lines.append("<i>Days = time since the level before it. Dated by the first paste that "
+                 "shows the level, so levels reached between pastes share a date "
+                 "(\"same paste\"). ≈ = read from your AP and medals, from before Ingress "
+                 "put Level in the stats.</i>")
+    picks = [(("· " if r == recursion else "") + (f"♻️ R{r}" if r else "Before"), f"tllvl:{aid}:{r}")
+             for r in runs]
+    return "\n".join(lines), keyboard(picks, *nav_rows)
 
 
 def all_stats_screen(conn, agent):
@@ -3140,6 +3296,24 @@ def btn_stats_full(conn, uid, ud, args):
     return (*full_stats_screen(conn, _agent(conn, uid, args[0])), None)
 
 
+def btn_timeline(conn, uid, ud, args):
+    page = int(args[1]) if len(args) > 1 and args[1].isdigit() else 0
+    return (*timeline_screen(conn, _agent(conn, uid, args[0]), page), None)
+
+
+def btn_timeline_year(conn, uid, ud, args):
+    return (*ap_timeline_screen(conn, _agent(conn, uid, args[0]), "year"), None)
+
+
+def btn_timeline_month(conn, uid, ud, args):
+    return (*ap_timeline_screen(conn, _agent(conn, uid, args[0]), "month"), None)
+
+
+def btn_timeline_levels(conn, uid, ud, args):
+    rec = int(args[1]) if len(args) > 1 and args[1].isdigit() else None
+    return (*levels_timeline_screen(conn, _agent(conn, uid, args[0]), rec), None)
+
+
 def btn_stats_all(conn, uid, ud, args):
     return (*all_stats_screen(conn, _agent(conn, uid, args[0])), None)
 
@@ -3469,6 +3643,10 @@ BUTTONS = {
     "stats": btn_stats,
     "astart": btn_agent_start,
     "amedals": btn_agent_medals,
+    "tline": btn_timeline,
+    "tlyear": btn_timeline_year,
+    "tlmonth": btn_timeline_month,
+    "tllvl": btn_timeline_levels,
     "grid": btn_grid,
     "gridkey": btn_grid_key,
     "gridkeydel": btn_grid_key_delete,
