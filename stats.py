@@ -877,6 +877,61 @@ STREAK_STATS = {"Longest Sojourner Streak"}
 MONTHLY_EVENT_STATS = {"First Saturday Events", "Second Sunday Events"}
 
 
+def medal_pace(conn, agent, stat: str):
+    """How much a medal's stat grows a day, or None with no growth measured yet."""
+    if stat in STREAK_STATS:
+        return 1.0
+    if stat in MONTHLY_EVENT_STATS:
+        return 1 / 30.44
+    rate = stat_daily_rate(conn, agent, stat)
+    return rate[0] if rate and rate[0] > 0 else None
+
+
+def next_level_eta(conn, agent, values: dict):
+    """When the next level should come at the agent's pace.
+
+    {"level", "target", "ap_left", "ap_days", "medal_days", "medals": [(medal, tier, days)],
+     "days"} — "days" is the later of the AP and medal estimates, None when one
+    of them can't be estimated (no pace yet, or not enough medals growing).
+    None at level 16 or without a level.
+    """
+    nl = next_level(values)
+    if nl is None:
+        return None
+    rate = stat_daily_rate(conn, agent, "Lifetime AP")
+    ap_pace = rate[0] if rate and rate[0] > 0 else None
+    if not nl["ap_left"]:
+        ap_days = 0
+    else:
+        ap_days = math.ceil(nl["ap_left"] / ap_pace) if ap_pace else None
+
+    progress = medal_progress(values)
+    chosen, picks, medal_days = set(), [], 0
+    # Highest tier first: a medal raised to Onyx also counts as "Platinum or better".
+    for tier, short in sorted(nl["missing"], key=lambda m: TIERS.index(m[0]), reverse=True):
+        ti = TIERS.index(tier)
+        options = []
+        for medal, stat, value, have, _nxt in progress:
+            if have >= ti or medal in chosen:
+                continue
+            thresholds = next(t for m, _s, t in MEDAL_STATS if m == medal)
+            pace = medal_pace(conn, agent, stat)
+            if pace:
+                options.append((math.ceil((thresholds[ti] - value) / pace), medal))
+        options.sort()
+        if len(options) < short:
+            medal_days = None
+            break
+        for days, medal in options[:short]:
+            chosen.add(medal)
+            picks.append((medal, tier, days))
+        medal_days = max(medal_days, options[short - 1][0])
+    days = None if ap_days is None or medal_days is None else max(ap_days, medal_days)
+    return {"level": nl["level"], "target": nl["target"], "ap_left": nl["ap_left"],
+            "ap_pace": ap_pace, "ap_days": ap_days, "medal_days": medal_days,
+            "medals": picks, "days": days}
+
+
 def near_medals(conn, agent, values: dict, limit: int = 5):
     """Medals closest to their next tier, with an estimate from the agent's daily pace.
 
@@ -894,13 +949,7 @@ def near_medals(conn, agent, values: dict, limit: int = 5):
             times = done + 1
         else:
             pct = int(value * 100 / nxt)
-        if stat in STREAK_STATS:
-            per_day = 1.0
-        elif stat in MONTHLY_EVENT_STATS:
-            per_day = 1 / 30.44
-        else:
-            rate = stat_daily_rate(conn, agent, stat)
-            per_day = rate[0] if rate and rate[0] > 0 else None
+        per_day = medal_pace(conn, agent, stat)
         left = nxt - value
         out.append({
             "medal": medal, "stat": stat, "value": value, "next": nxt,

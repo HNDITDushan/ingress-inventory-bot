@@ -2204,6 +2204,38 @@ def ap_timeline_screen(conn, agent, kind: str):
     return "\n".join(lines), nav
 
 
+def next_level_eta_block(eta, so_far) -> str:
+    """🎯 NEXT LEVEL ETA: when L+1 should come, from AP and the medals still needed."""
+    now = datetime.now()
+    target = eta["target"]
+    rows = []
+    if eta["ap_left"]:
+        if eta["ap_days"] is not None:
+            rows.append(f"⚡ AP: <b>{fmt_short(eta['ap_left'])}</b> left · ~{fmt_days(eta['ap_days'])} "
+                        f"<i>({fmt_short(round(eta['ap_pace']))}/day)</i>")
+        else:
+            rows.append(f"⚡ AP: <b>{fmt_short(eta['ap_left'])}</b> left · <i>no AP pace yet</i>")
+    else:
+        rows.append("⚡ AP: ✅ done")
+    if eta["medals"]:
+        for medal, tier, days in eta["medals"]:
+            rows.append(f"{TIER_EMOJI[tier]} {esc(medal)} → {tier} · ~{fmt_days(days)}")
+    elif eta["medal_days"] is None:
+        rows.append("🏅 Medals: <i>not enough medals growing to estimate</i>")
+    elif target >= 9:
+        rows.append("🏅 Medals: ✅ done")
+    if eta["days"] == 0:
+        head = f"🎯 <b>L{target}</b> · ready: it should show with your next stats"
+    elif eta["days"] is not None:
+        when = now + timedelta(days=eta["days"])
+        head = (f"🎯 <b>L{target} ETA</b> · ~{when:%d %b %Y} · in <b>{fmt_days(eta['days'])}</b>\n"
+                f"   <i>L{eta['level']} would take ~{fmt_days(so_far + eta['days'])} in all</i>")
+    else:
+        head = f"🎯 <b>L{target} ETA</b> · <i>can't estimate yet</i>"
+    return (head + "\n<blockquote>" + "\n".join(rows) + "</blockquote>"
+            "\n<i>At your daily pace; medals from stats only, so event medals may make it sooner.</i>")
+
+
 def levels_timeline_screen(conn, agent, recursion=None):
     """🆙 Levels: when each level was reached and how many days it took, one
     Recursion at a time (the latest first)."""
@@ -2242,6 +2274,11 @@ def levels_timeline_screen(conn, agent, recursion=None):
         so_far = (datetime.now() - last["at"]).total_seconds() / 86400
         if level and level < 16:
             lines.append(f"⏳ Now L{level} for {fmt_days(so_far)} so far")
+            eta = stats.next_level_eta(conn, agent, dict(latest["values"], Level=level))
+            if eta:
+                lines.append(next_level_eta_block(eta, so_far))
+        elif level == 16:
+            lines.append("🏆 At L16, the top level. Recursion is open to you.")
     lines.append("<i>Days = time since the level before it. Dated by the first paste that "
                  "shows the level, so levels reached between pastes share a date "
                  "(\"same paste\"). ≈ = read from your AP and medals, from before Ingress "

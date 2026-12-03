@@ -140,6 +140,9 @@ Send `/start` (or `/menu`). Everything can be done with buttons:
   - 🆙 **Levels**: each level reached in a Recursion, with the days it took since
     the level before, and L1 → top in N days. Tap ♻️ R1, R2… to see each Recursion.
     Pastes from before Ingress showed Level are read from Current AP and medals (≈).
+    Under the latest Recursion, 🎯 **next level ETA**: the date the next level should
+    come at your daily pace — the later of the AP left and the fastest medals that
+    would fill the tiers still needed — and how long your current level would take.
 
 Buttons never expire. Old menus keep working, even after the bot restarts.
 
